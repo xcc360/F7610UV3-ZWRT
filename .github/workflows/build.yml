@@ -7,10 +7,15 @@ on:
         description: "ZWRT 源码 ref（分支/标签/commit）"
         required: false
         default: "master"
-      build_upstream_f7615uv3b:
-        description: "同时编译 ZWRT 上游参考机型 zte_f7615uv3b（推荐，用于对比）"
-        type: boolean
-        default: true
+      # 注意：OpenWrt 的 DEVICE 选择是单选 choice（一个 .config 只能选一个设备），
+      # 不能用布尔值“同时编两个设备”——那样只会保留最后一个，另一个机型不会出固件。
+      device:
+        description: "目标设备（单 profile 构建）"
+        type: choice
+        default: "zte_f7610uv3"
+        options:
+          - zte_f7610uv3
+          - zte_f7615uv3b
       upload_release:
         description: "构建成功后把产物挂到 Release（tag: ci-latest），便于直接单文件下载"
         type: boolean
@@ -33,12 +38,13 @@ concurrency:
 env:
   ZWRT_REPO: https://github.com/fxfall/ZWRT.git
   # ccache：跨 run 复用已编译目标文件，避免每次全量重编。
-  # OpenWrt 在 CONFIG_CCACHE=y 时默认目录就是 $(TOPDIR)/.ccache = zwrt/.ccache，
-  # 这里显式指定到同一路径，方便对 zwrt/.ccache 做 Actions 缓存。
+  # 关键：CONFIG_CCACHE 在 Kconfig 里依赖 CONFIG_DEVEL（bool ... if DEVEL），
+  # 不写 CONFIG_DEVEL=y 时 defconfig 会静默丢掉 CONFIG_CCACHE，ccache 完全不生效。
+  # OpenWrt 在 CONFIG_CCACHE=y 时把 CCACHE_DIR 设为 $(TOPDIR)/.ccache = zwrt/.ccache。
   CCACHE_DIR: ${{ github.workspace }}/zwrt/.ccache
   CCACHE_MAXSIZE: 2G
   CCACHE_COMPRESS: "true"
-  CCACHE_COMPRESSLEVEL: "6"
+  CCACHE_COMPRESSLEVEL: "3"
   CCACHE_NOHASHDIR: "1"
   CCACHE_SLOPPINESS: "time_macros"
 
@@ -47,6 +53,8 @@ jobs:
     name: Compile (ubuntu-24.04, x86_64)
     runs-on: ubuntu-24.04
     timeout-minutes: 355
+    env:
+      DEVICE: ${{ inputs.device || 'zte_f7610uv3' }}
     steps:
       - name: Checkout build repo
         uses: actions/checkout@v4
@@ -109,13 +117,19 @@ jobs:
       - name: Configure (.config)
         run: |
           cd zwrt
+          DEVICE="${DEVICE:-zte_f7610uv3}"
+          case "$DEVICE" in
+            zte_f7610uv3|zte_f7615uv3b) ;;
+            *) echo "::error::不支持的设备: $DEVICE"; exit 2 ;;
+          esac
+          echo "target device = $DEVICE"
           {
             echo "CONFIG_TARGET_zte=y"
             echo "CONFIG_TARGET_zte_zx279133=y"
-            echo "CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7610uv3=y"
-            if [ "${{ inputs.build_upstream_f7615uv3b }}" != "false" ]; then
-              echo "CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615uv3b=y"
-            fi
+            # 一次只写一个 DEVICE：它是 choice，写两个只会保留最后一个
+            echo "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y"
+            # CCACHE 依赖 DEVEL：缺 DEVEL 时 CONFIG_CCACHE 会被 defconfig 丢掉
+            echo "CONFIG_DEVEL=y"
             echo "CONFIG_CCACHE=y"
             # default-settings-30 / default-settings-chn-30 在 package/install 阶段
             # 硬依赖这两个包，显式打开，避免依赖推导缺项导致编译 1 小时后才失败
@@ -123,16 +137,34 @@ jobs:
             echo "CONFIG_PACKAGE_luci-i18n-base-zh-cn=y"
           } > .config
           make defconfig
-          grep -E "CONFIG_TARGET_zte_zx279133_DEVICE_(zte_f7610uv3|zte_f7615uv3b)=y" .config
-          grep -E "^CONFIG_TARGET_(BOARD|SUBTARGET)|^CONFIG_TARGET_MULTI_PROFILE" .config || true
-          # 快速失败：确认 luci 相关包已进入配置
+          # 快速失败 1：目标设备必须真的被选中，且只能有一个设备
+          if ! grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config; then
+            echo "::error::目标设备 ${DEVICE} 未被 defconfig 选中"
+            grep -E "^CONFIG_TARGET_PROFILE|^CONFIG_TARGET_.*_DEVICE_.*=y" .config || true
+            exit 1
+          fi
+          n="$(grep -c '^CONFIG_TARGET_zte_zx279133_DEVICE_.*=y' .config || true)"
+          if [ "$n" != "1" ]; then
+            echo "::error::选中了 $n 个设备（DEVICE 是单选 choice，只能 1 个）"
+            grep '^CONFIG_TARGET_zte_zx279133_DEVICE_.*=y' .config || true
+            exit 1
+          fi
+          grep -E "^CONFIG_TARGET_(BOARD|SUBTARGET|PROFILE)|^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config
+          # 快速失败 2：DEVEL + CCACHE 必须进入最终配置，否则缓存形同虚设
+          for s in CONFIG_DEVEL CONFIG_CCACHE; do
+            if ! grep -q "^${s}=y" .config; then
+              echo "::error::${s}=y 未进入最终配置（CCACHE 依赖 DEVEL=y），ccache 不会生效"
+              exit 1
+            fi
+          done
+          # 快速失败 3：确认 luci 相关包已进入配置
           for p in luci luci-i18n-base-zh-cn; do
             if ! grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
               echo "::error::CONFIG_PACKAGE_${p}=y 未生成，检查 feeds 是否安装成功"
               exit 1
             fi
           done
-          echo "luci packages enabled: OK"
+          echo "configured OK: device=${DEVICE}, DEVEL+CCACHE=y, luci OK"
 
       # ---------- 缓存（1）：dl/ 源码包 ----------
       # 必须放在 Configure 之后：key 里 hashFiles('zwrt/.config') 要等 .config 生成才有值。
@@ -252,7 +284,7 @@ jobs:
             echo "## ZWRT F7610UV3 云编译结果"
             echo ""
             echo "- 触发: \`${{ github.event_name }}\` / ref: \`${{ inputs.zwrt_ref || 'master' }}\`"
-            echo "- 设备: \`zte_f7610uv3\`（+ 上游参考 \`zte_f7615uv3b\`）"
+            echo "- 设备: \`${DEVICE}\`（单选 profile）"
             echo "- 缓存: dl hit=\`${{ steps.cache-dl.outputs.cache-hit || 'false' }}\`，ccache hit=\`${{ steps.cache-ccache.outputs.cache-hit || 'false' }}\`"
             echo ""
             echo "| 文件 | 大小 |"
@@ -286,5 +318,12 @@ jobs:
           ls -l out
           gh release view ci-latest >/dev/null 2>&1 || \
             gh release create ci-latest --title "CI latest build (F7610UV3 ZWRT)" \
-              --notes "由 GitHub Actions 自动构建的 ZWRT 固件（zte_f7610uv3 + zte_f7615uv3b）。每次成功构建覆盖上传。" --prerelease
+              --notes "由 GitHub Actions 自动构建的 ZWRT 固件（每次构建单个设备 profile：zte_f7610uv3 或 zte_f7615uv3b）。每次成功构建覆盖上传，并清理上次遗留的旧资产。" --prerelease
+          # 清理上次构建遗留、本次没有产出的旧资产（例如上次编的另一个设备），避免下载到过时文件
+          for a in $(gh release view ci-latest --json assets --jq '.assets[].name' 2>/dev/null || true); do
+            if [ ! -f "out/$a" ]; then
+              echo "remove stale asset: $a"
+              gh release delete-asset ci-latest "$a" --yes >/dev/null 2>&1 || true
+            fi
+          done
           gh release upload ci-latest out/* --clobber

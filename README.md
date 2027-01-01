@@ -5,9 +5,9 @@
 
 ## 这个仓库产出什么
 
-- `immortalwrt-zte-zx279133-zte_f7610uv3-initramfs.itb` —— **内存版（initramfs）FIT 镜像**，给免拆引导（TFTP / 读 A 槽 `kernel1`）使用，不写闪存也能起系统。
-- `immortalwrt-zte-zx279133-zte_f7610uv3-squashfs-sysupgrade.bin` —— 持久化 sysupgrade 包（刷入 `linux,ubi` 区）。
-- 同时顺带产出 ZWRT 上游参考机型 `zte_f7615uv3b` 的同名产物（硬件与 F7610UV3 最接近，用于对比/兜底）；如不需要可在触发时关闭。
+- `zwrt-zte-zx279133-zte_f7610uv3-initramfs.itb` —— **内存版（initramfs）FIT 镜像**，给免拆引导（TFTP / 读 A 槽 `kernel1`）使用，不写闪存也能起系统。
+- `zwrt-zte-zx279133-zte_f7610uv3-squashfs-sysupgrade.bin` —— 持久化 sysupgrade 包（刷入 `linux,ubi` 区）。
+- 触发时可把 `device` 选成 `zte_f7615uv3b` 单独编上游参考机型的同名产物（与 F7610UV3 最接近，硬件最同源，用于对比/兜底）。
 - 每次构建的完整 `build.log`、`.config` 与 `SHA256SUMS.txt` 作为 Actions artifacts 保留 30 天；构建成功会上传到 Release **`ci-latest`**（push 与手动触发均会覆盖上传），可直接单文件下载。
 
 ## 仓库结构
@@ -19,7 +19,9 @@ device/zte_f7610uv3.mk              F7610UV3 设备 profile（OpenWrt image Make
 scripts/apply-device.sh             把 device/ 叠加进 ZWRT 源码树并自检
 ```
 
-工作流做的事：清磁盘 → 装编译依赖 → 浅克隆 ZWRT（可指定 ref）→ 叠加 `device/` → `feeds update/install` → 写 `.config` 并 `make defconfig` → 恢复 dl 缓存 → `make download` → 保存 dl 缓存 → 恢复 ccache → `make -j$(nproc)` → 保存 ccache → 清理旧缓存 → 收集产物 → 上传 artifact / Release。
+工作流做的事：清磁盘 → 装编译依赖 → 浅克隆 ZWRT（可指定 ref）→ 叠加 `device/` → `feeds update/install` → 写 `.config`（含 `CONFIG_DEVEL=y` + `CONFIG_CCACHE=y`）并 `make defconfig` → 自检设备/缓存/包 → 恢复 dl 缓存 → `make download` → 保存 dl 缓存 → 恢复 ccache → `make -j$(nproc)` → 保存 ccache → 清理旧缓存 → 收集产物 → 上传 artifact / Release。
+
+> 设备选择是 OpenWrt 的**单选 choice**：一次只编一个 `device`（默认 `zte_f7610uv3`；要参考机型就另触发一次并把 `device` 选成 `zte_f7615uv3b`）。早期版本同时写两个 `..._DEVICE_*=y` 会被 `defconfig` 以 `changes choice state` 覆盖成最后一个，结果只出 `f7615uv3b` 固件、没有 F7610UV3 的——工作流现在会自检“选中设备数必须为 1”。
 
 ### 缓存策略（避免每次全量重编）
 
@@ -28,15 +30,16 @@ scripts/apply-device.sh             把 device/ 叠加进 ZWRT 源码树并自�
 | 源码包 | `zwrt/dl` | `zwrt-dl-<ref>-<hash(.config)>` | 命中即跳过重复下载；按 `.config` 哈希区分，失败也保存，保留最新 2 条 |
 | 编译缓存 | `zwrt/.ccache` | `zwrt-ccache-<ref>-<run_id>`，restore 按前缀取最新 | OpenWrt `CONFIG_CCACHE=y` 产物；**编译失败也会保存**（restore/save 分离），限制 2 GB（压缩） |
 
-- GitHub 仓库缓存上限 10 GB，工作流最后一步会删除旧的 `zwrt-ccache-*` / `zwrt-dl-*` 条目（只留最新），并打印当前缓存清单。
-- 首次运行是冷缓存，仍需全量编译一次（1–3 小时）；之后同一 `zwrt_ref` 的重新构建会复用 ccache，通常明显缩短；升级 ZWRT 版本后缓存仍可用（按目标文件内容匹配，仅重新编译变化的部分）。
+- **ccache 生效前提**：`CONFIG_CCACHE` 在 Kconfig 里是 `bool "Use ccache" if DEVEL`，所以 `.config` 必须同时有 `CONFIG_DEVEL=y` 与 `CONFIG_CCACHE=y`，否则 `defconfig` 会静默丢掉 `CCACHE`（工作流自检两者都必须在最终 `.config` 里）。
+- GitHub 仓库缓存上限 10 GB，工作流最后一步会删除旧的 `zwrt-ccache-*` / `zwrt-dl-*` 条目（ccache 只留最新 1 条、dl 留 2 条），并打印当前缓存清单。
+- 首次运行是冷缓存，仍需全量编译一次（1–3 小时）；之后同一 `zwrt_ref` 的重新构建会复用 ccache（命中率可在 run 的 `ccache stats` 步骤查看），通常明显缩短；升级 ZWRT 版本后缓存仍可用（按目标文件内容匹配，仅重新编译变化的部分）。
 - 缓存步骤全部 `continue-on-error: true`，缓存故障不会导致构建失败。
 
 ## 如何触发
 
 1. 打开仓库 **Actions** → `Build ZWRT for F7610UV3` → **Run workflow**：
    - `zwrt_ref`：留空即 `master`，可填标签或 commit。
-   - `build_upstream_f7615uv3b`：默认 `true`（同时编译上游参考机型）。
+   - `device`：`zte_f7610uv3`（默认，本项目目标）或 `zte_f7615uv3b`（上游参考机型，用于对比/兜底）。
    - `upload_release`：默认 `true`（把产物挂到 `ci-latest` Release）。
 2. 或者直接 push 修改到 `device/`、`scripts/`、工作流文件也会触发。
 3. 完成后在 **Releases → ci-latest**（或本次 run 的 Artifacts → `f7610uv3-zwrt-build-<run>`）下载。
