@@ -26,9 +26,10 @@
  *                0x01700000..0x02700000  kernel (raw FIT .itb, 16 MiB)
  *                0x02700000..0x0ff00000  linux,ubi (216 MiB)
  *                0x0ff00000..0x10000000  bbt_reserved (1 MiB, RO)
- *  - Ethernet: MDIO uni-phy list <0xa 0xb 0xc 0xd 0x5 0x1c 0x2>;
- *              OEM modules rlt8226b + zx279051 (same 2.5G PHY family as
- *              F7615UV3b: RTL8226B/RTL8221B or ZX279051, C45 auto-detect).
+ *  - Ethernet: 4x 1GbE RJ45 driven by internal GE PHYs at MDIO0 0xa..0xd
+ *              (lan1..lan4). No 2.5G port on this board; the inherited
+ *              RTL8221B/RTL8226B C45 PHY at MDIO0:1 does not respond
+ *              (mdio uni-phy list <0xa 0xb 0xc 0xd ...>).
  *  - PON:      GN28L96 BOSA (bob_GN28L96_gpon.bin); OEM module list has
  *              GN28L96 + epondrv. Upstream adaptive BOSA handling applies.
  *  - Wi-Fi:    MT7916 DBDC on PCIe (14c3:7906 + 14c3:790a).
@@ -187,18 +188,17 @@
 	pinctrl-0 = <&mdio0_pins>;
 
 	/*
-	 * 2.5GbE PHY at MDIO0 address 1 with bus-level active-low hardware
-	 * reset on gpio0.8 (p0-7). Realtek RTL8221B/RTL8226B probes natively
-	 * via Clause 45; alternate ZTE ZX279051 BOM batches (MMD 7.2 = 0x84b9)
-	 * are auto-detected by the C45 fallback in phy_device.c.
+	 * F7610UV3 has no 2.5GbE port: all four RJ45 ports are 1GbE on the
+	 * SoC internal GE PHYs (MDIO0 0xa..0xd). The inherited RTL8221B/
+	 * RTL8226B C45 PHY at MDIO0 address 1 does not exist on this board.
 	 */
 	reset-gpios = <&gpio0 8 GPIO_ACTIVE_LOW>;
 	reset-delay-us = <50000>;
 	reset-post-delay-us = <300000>;
 
-	phy_25g: ethernet-phy@1 {
-		compatible = "ethernet-phy-ieee802.3-c45";
-		reg = <0x1>;
+	phy10: ethernet-phy@a {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0xa>;
 	};
 };
 
@@ -206,12 +206,30 @@
 	status = "disabled";
 };
 
+/*
+ * NPPT XMAC0 is the internal conduit on this board, not lan1
+ * (F7615UV3b used it for the 2.5G port; F7610UV3 has none).
+ */
 &nppt {
-	label = "lan1";
-	phy-handle = <&phy_25g>;
+	label = "eth0";
+	phy-mode = "10gbase-r";
+
+	fixed-link {
+		speed = <10000>;
+		full-duplex;
+		asym-pause;
+	};
 };
 
+/* 4x internal 1GbE PHYs (0xa..0xd) -> lan1..lan4. */
 &direct_ge_ports {
+	port@0 {
+		reg = <0>;
+		phy-handle = <&phy10>;
+		phy-mode = "gmii";
+		label = "lan1";
+	};
+
 	port@1 {
 		label = "lan2";
 	};
