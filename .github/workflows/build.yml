@@ -1,0 +1,193 @@
+name: Build ZWRT for F7610UV3
+
+on:
+  workflow_dispatch:
+    inputs:
+      zwrt_ref:
+        description: "ZWRT 源码 ref（分支/标签/commit）"
+        required: false
+        default: "master"
+      build_upstream_f7615uv3b:
+        description: "同时编译 ZWRT 上游参考机型 zte_f7615uv3b（推荐，用于对比）"
+        type: boolean
+        default: true
+      upload_release:
+        description: "构建成功后把产物挂到 Release（tag: ci-latest），便于直接单文件下载"
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build.yml"
+      - "device/**"
+      - "scripts/**"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-f7610uv3-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZWRT_REPO: https://github.com/fxfall/ZWRT.git
+
+jobs:
+  build:
+    name: Compile (ubuntu-24.04, x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - name: Checkout build repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          set -x
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
+                      /usr/local/share/boost /usr/local/lib/node_modules /opt/microsoft /usr/share/swift \
+                      "$AGENT_TOOLSDIRECTORY" /usr/local/.ghcup
+          sudo apt-get clean
+          df -h / /mnt || true
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          PKGS="ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler diffutils ecj fastjar file flex \
+            gawk gcc-multilib gettext git gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev \
+            libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz \
+            mkisofs msmtp ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply \
+            python3-docutils python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion \
+            swig texinfo uglifyjs unzip upx-ucl vim wget xmlto xxd zlib1g-dev zstd"
+          if ! sudo apt-get install -y --no-install-recommends $PKGS; then
+            echo "::warning::整批安装失败，改为逐个安装（忽略缺失包）"
+            for p in $PKGS; do
+              sudo apt-get install -y --no-install-recommends "$p" || echo "::warning::跳过不可用依赖: $p"
+            done
+          fi
+          for t in gcc g++ make python3 perl awk rsync unzip ccache; do command -v "$t" >/dev/null || echo "::warning::缺少常用工具 $t"; done
+
+      - name: Clone ZWRT
+        run: |
+          REF="${{ inputs.zwrt_ref || 'master' }}"
+          echo "ZWRT ref = $REF"
+          git clone --depth 1 --branch "$REF" "$ZWRT_REPO" zwrt 2>/dev/null || {
+            mkdir -p zwrt
+            git -C zwrt init -q
+            git -C zwrt remote add origin "$ZWRT_REPO"
+            git -C zwrt fetch --depth 1 origin "$REF"
+            git -C zwrt checkout -q FETCH_HEAD
+          }
+          git -C zwrt log -1 --format='ZWRT commit: %H  %ci  %s'
+          du -sh zwrt
+
+      - name: Apply F7610UV3 device overlay
+        run: bash scripts/apply-device.sh zwrt
+
+      - name: Configure (.config)
+        run: |
+          cd zwrt
+          {
+            echo "CONFIG_TARGET_zte=y"
+            echo "CONFIG_TARGET_zte_zx279133=y"
+            echo "CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7610uv3=y"
+            if [ "${{ inputs.build_upstream_f7615uv3b }}" != "false" ]; then
+              echo "CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615uv3b=y"
+            fi
+            echo "CONFIG_CCACHE=y"
+          } > .config
+          make defconfig
+          grep -E "CONFIG_TARGET_zte_zx279133_DEVICE_(zte_f7610uv3|zte_f7615uv3b)=y" .config
+          grep -E "^CONFIG_TARGET_(BOARD|SUBTARGET)|^CONFIG_TARGET_MULTI_PROFILE" .config || true
+
+      - name: Feeds update and install
+        run: |
+          cd zwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Download upstream sources
+        run: |
+          cd zwrt
+          set +e
+          for i in 1 2 3; do
+            make download -j"$(nproc)" && break
+            echo "::warning::make download 第 $i 次未完全成功，重试"
+            sleep 10
+          done
+          # 清掉下载失败留下的空/占位小文件，避免误用
+          find dl -type f -size -1024c -delete 2>/dev/null || true
+          du -sh dl 2>/dev/null || true
+
+      - name: Compile firmware
+        run: |
+          set -o pipefail
+          cd zwrt
+          echo "nproc = $(nproc)"
+          make -j"$(nproc)" V=s 2>&1 | tee ../build.log | tail -n 60
+
+      - name: Show failure tail
+        if: failure()
+        run: |
+          echo "===== 最后 120 行构建日志 ====="
+          tail -n 120 build.log 2>/dev/null || true
+
+      - name: Collect artifacts
+        if: always()
+        run: |
+          set -e
+          mkdir -p out
+          if [ -d zwrt/bin/targets/zte/zx279133 ]; then
+            find zwrt/bin/targets/zte/zx279133 -maxdepth 1 -type f \
+              \( -name "*.itb" -o -name "*sysupgrade*" -o -name "sha256sums" -o -name "*.buildinfo" -o -name "*.manifest" \) \
+              -exec cp -v {} out/ \;
+          fi
+          cp -v zwrt/.config out/build.config 2>/dev/null || true
+          ( cd out && sha256sum * > SHA256SUMS.txt 2>/dev/null || true )
+          ls -l out || true
+          du -sh out || true
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## ZWRT F7610UV3 云编译结果"
+            echo ""
+            echo "- 触发: \`${{ github.event_name }}\` / ref: \`${{ inputs.zwrt_ref || 'master' }}\`"
+            echo "- 设备: \`zte_f7610uv3\`（+ 上游参考 \`zte_f7615uv3b\`）"
+            echo ""
+            echo "| 文件 | 大小 |"
+            echo "| :--- | :--- |"
+            if [ -d out ]; then
+              for f in out/*; do [ -f "$f" ] && printf '| `%s` | %s |\n' "$(basename "$f")" "$(stat -c%s "$f")"; done
+            fi
+            echo ""
+            echo '```'
+            cat out/SHA256SUMS.txt 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: f7610uv3-zwrt-build-${{ github.run_number }}
+          path: |
+            out/*
+            build.log
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Publish to Release ci-latest
+        if: success() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.upload_release != false))
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          ls -l out
+          gh release view ci-latest >/dev/null 2>&1 || \
+            gh release create ci-latest --title "CI latest build (F7610UV3 ZWRT)" \
+              --notes "由 GitHub Actions 自动构建的 ZWRT 固件（zte_f7610uv3 + zte_f7615uv3b）。每次成功构建覆盖上传。" --prerelease
+          gh release upload ci-latest out/* --clobber
