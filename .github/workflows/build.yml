@@ -86,6 +86,16 @@ jobs:
       - name: Apply F7610UV3 device overlay
         run: bash scripts/apply-device.sh zwrt
 
+      # 注意顺序：必须先把 feeds（尤其是 luci）update/install 到源码树，
+      # 再写 .config 并 `make defconfig`。否则 defconfig 扫描时看不到 luci 等
+      # feed 包，default-settings-30 依赖的 luci / luci-i18n-base-zh-cn 不会被
+      # 选中，最终 package/install 阶段 apk 报 "luci (no such package)"。
+      - name: Feeds update and install
+        run: |
+          cd zwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
       - name: Configure (.config)
         run: |
           cd zwrt
@@ -97,16 +107,22 @@ jobs:
               echo "CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7615uv3b=y"
             fi
             echo "CONFIG_CCACHE=y"
+            # default-settings-30 / default-settings-chn-30 在 package/install 阶段
+            # 硬依赖这两个包，显式打开，避免依赖推导缺项导致编译 1 小时后才失败
+            echo "CONFIG_PACKAGE_luci=y"
+            echo "CONFIG_PACKAGE_luci-i18n-base-zh-cn=y"
           } > .config
           make defconfig
           grep -E "CONFIG_TARGET_zte_zx279133_DEVICE_(zte_f7610uv3|zte_f7615uv3b)=y" .config
           grep -E "^CONFIG_TARGET_(BOARD|SUBTARGET)|^CONFIG_TARGET_MULTI_PROFILE" .config || true
-
-      - name: Feeds update and install
-        run: |
-          cd zwrt
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
+          # 快速失败：确认 luci 相关包已进入配置
+          for p in luci luci-i18n-base-zh-cn; do
+            if ! grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
+              echo "::error::CONFIG_PACKAGE_${p}=y 未生成，检查 feeds 是否安装成功"
+              exit 1
+            fi
+          done
+          echo "luci packages enabled: OK"
 
       - name: Download upstream sources
         run: |
