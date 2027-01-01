@@ -17,22 +17,30 @@
 device/zx279133-zte-f7610uv3.dts   F7610UV3 设备树（衍生自上游 f7615uv3b）
 device/zte_f7610uv3.mk              F7610UV3 设备 profile（OpenWrt image Makefile）
 scripts/apply-device.sh             把 device/ 叠加进 ZWRT 源码树并自检
+scripts/wf-install-deps.sh          安装 apt 编译依赖（失败自动切清华镜像重试）
+scripts/wf-configure.sh             写 .config + defconfig + 设备/CCACHE/luci 硬断言，输出 Config-final.txt
+scripts/wf-cache.sh                 缓存键计算 / 源码 mtime 准备 / 过期缓存清理
+scripts/wf-build.sh                 编译固件 + 镜像负载断言 + 产物整理到 out/
 ```
 
-工作流做的事：清磁盘 → 装编译依赖 → 浅克隆 ZWRT（可指定 ref）→ 叠加 `device/` → `feeds update/install` → 写 `.config`（含 `CONFIG_DEVEL=y` + `CONFIG_CCACHE=y`）并 `make defconfig` → 自检设备/缓存/包 → 恢复 dl 缓存 → `make download` → 保存 dl 缓存 → 恢复 ccache → `make -j$(nproc)` → 保存 ccache → 清理旧缓存 → 收集产物 → 上传 artifact / Release。
+工作流做的事（结构参照 [HG5585F-PonWRT](https://github.com/xcc360/HG5585F-PonWRT)）：清磁盘 → 装依赖 → 浅克隆 ZWRT（可指定 ref）→ 叠加 `device/` → `feeds update/install` → **计算缓存键** → **恢复 4 类缓存**（工具链/host、ccache、dl、target 包与内核构建产物）→ 写 `.config`（含 `CONFIG_DEVEL=y` + `CONFIG_CCACHE=y`）并 `make defconfig` + 自检 →（`test_only` 时到此为止，只上传 `Config-final.txt`）→ `make download` → **单独编 toolchain 并存缓存** → `make -j$(nproc)`（失败自动 `-j1 V=s` 重试）→ 镜像负载断言 → 保存 target/ccache/dl 缓存 → 清理旧缓存 → 产物 artifact / Release。
 
 > 设备选择是 OpenWrt 的**单选 choice**：一次只编一个 `device`（默认 `zte_f7610uv3`；要参考机型就另触发一次并把 `device` 选成 `zte_f7615uv3b`）。早期版本同时写两个 `..._DEVICE_*=y` 会被 `defconfig` 以 `changes choice state` 覆盖成最后一个，结果只出 `f7615uv3b` 固件、没有 F7610UV3 的——工作流现在会自检“选中设备数必须为 1”。
 
 ### 缓存策略（避免每次全量重编）
 
-| 缓存 | 路径 | Key | 说明 |
-| :--- | :--- | :--- | :--- |
-| 源码包 | `zwrt/dl` | `zwrt-dl-<ref>-<hash(.config)>` | 命中即跳过重复下载；按 `.config` 哈希区分，失败也保存，保留最新 2 条 |
-| 编译缓存 | `zwrt/.ccache` | `zwrt-ccache-<ref>-<run_id>`，restore 按前缀取最新 | OpenWrt `CONFIG_CCACHE=y` 产物；**编译失败也会保存**（restore/save 分离），限制 2 GB（压缩） |
+| 缓存 | 路径 | Key | 保留 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| 工具链 / host | `zwrt/build_dir/toolchain-*`、`build_dir/host`、`build_dir/hostpkg`、`build_dir/stamp`、`staging_dir/host`、`staging_dir/hostpkg`、`staging_dir/toolchain*` | `f7610uv3-tc-<hash(tools/ + toolchain/ + include/gcc-version.mk + include/kernel-defaults.mk + target/linux/zte/Makefile)>` | 1 | 与机型/配置无关；DTS 或 `.config` 改动不会让它失效。toolchain 单独一步编译后立即保存，后面包编译失败也不丢 |
+| ccache | `zwrt/.ccache` | `f7610uv3-ccache-<tc-hash>-<run_id>`，restore 按前缀取最新（兼容旧 `zwrt-ccache-*` 一次） | 1 | OpenWrt `CONFIG_CCACHE=y` 产物（`CCACHE_MAXSIZE=2G` 压缩）；**编译失败也会保存**（restore/save 分离） |
+| 源码包 | `zwrt/dl` | `f7610uv3-dl-<ISO 周>`，restore 前缀取上代 | 1 | 命中即跳过重复下载；按 ISO 周滚动，跨周也靠前缀取上代 |
+| target 包 / 内核构建产物 | `zwrt/build_dir/target-*`、`zwrt/staging_dir/target-*` | `f7610uv3-pkg-<hash(源码 commit + device + device/ 内容 + apply-device.sh + wf-configure.sh + 各 feed 实际 commit)>` | 1 | **增量编译的关键**：命中则 `make` 直接跳过已编译的包与内核，只补变化部分。任一输入变化（改 DTS、换 ZWRT commit、feed 滚动、改配置脚本）都会换 key，自动回落到冷编译，不会复用旧 DTS 的产物 |
 
+- **mtime 技巧（必须）**：`wf-configure.sh` 一开始会调用 `wf-cache.sh prepare`，把本次新检出的源码/feeds 的 mtime 统一调旧到 `2020-01-01`（`build_dir`/`staging_dir` 除外）；缓存恢复出来的产物保留各自原时序（stamp 晚于产物），`make` 才会判定“已是最新”而跳过重编。不要反过来统一 touch 缓存里的 stamp，否则整条链会重编。
+- **缓存命中时**：`compute cache keys` 后的 `Restore ...` 步骤 `cache-hit` 为 `true`，对应的 `Save ...` 步骤会被跳过，不会重复上传同一 key。
 - **ccache 生效前提**：`CONFIG_CCACHE` 在 Kconfig 里是 `bool "Use ccache" if DEVEL`，所以 `.config` 必须同时有 `CONFIG_DEVEL=y` 与 `CONFIG_CCACHE=y`，否则 `defconfig` 会静默丢掉 `CCACHE`（工作流自检两者都必须在最终 `.config` 里）。
-- GitHub 仓库缓存上限 10 GB，工作流最后一步会删除旧的 `zwrt-ccache-*` / `zwrt-dl-*` 条目（ccache 只留最新 1 条、dl 留 2 条），并打印当前缓存清单。
-- 首次运行是冷缓存，仍需全量编译一次（1–3 小时）；之后同一 `zwrt_ref` 的重新构建会复用 ccache（命中率可在 run 的 `ccache stats` 步骤查看），通常明显缩短；升级 ZWRT 版本后缓存仍可用（按目标文件内容匹配，仅重新编译变化的部分）。
+- **配额与清理**：GitHub 仓库缓存上限 10 GB，最后一步 `wf-cache.sh prune` 用 API 把每类缓存只留最新 1 条（`tc`/`pkg`/`ccache`/`dl` 各 1），并删除旧命名的 `zwrt-*` 条目。
+- 首次运行（或改 DTS 后）是冷缓存，仍需全量编译一次（约 1.5–2 小时，toolchain 单独成缓存）；之后只要缓存键不变，重跑 `make` 走增量，通常只需几分钟到十几分钟。`use_build_cache=false` 可强制一次干净全量（验证冷编译是否仍可用）。
 - 缓存步骤全部 `continue-on-error: true`，缓存故障不会导致构建失败。
 
 ## 如何触发
@@ -41,9 +49,12 @@ scripts/apply-device.sh             把 device/ 叠加进 ZWRT 源码树并自�
    - `zwrt_ref`：留空即 `master`，可填标签或 commit。
    - `device`：`zte_f7610uv3`（默认，本项目目标）或 `zte_f7615uv3b`（上游参考机型，用于对比/兜底）。
    - `upload_release`：默认 `true`（把产物挂到 `ci-latest` Release）。
+   - `test_only`：默认 `false`；设为 `true` 只做 依赖→克隆→feeds→缓存键→配置+断言 并上传 `Config-final.txt`（约 2 分钟），用于快速验证 DTS/config 改动，不编译。
+   - `use_build_cache`：默认 `true`；设 `false` 时跳过工具链与 target 构建缓存（保留 dl/ccache），用于干净全量复验。
 2. 或者直接 push 修改到 `device/`、`scripts/`、工作流文件也会触发。
 3. 完成后在 **Releases → ci-latest**（或本次 run 的 Artifacts → `f7610uv3-zwrt-build-<run>`）下载。
-   - 单次完整源码编译通常需要 1–3 小时（ubuntu-24.04 4 核 runner），超时上限设为 355 分钟。
+   - 冷缓存全量编译约 1.5–2 小时（ubuntu-24.04 4 核 runner），超时上限 420 分钟；缓存命中后的增量编译通常 < 20 分钟。
+   - 同 ref 的多次触发**串行排队**（`cancel-in-progress: false`），不会中途互相取消。
 
 ## 产物怎么用（免拆路线，配套本地文档）
 

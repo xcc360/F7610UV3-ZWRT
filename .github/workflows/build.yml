@@ -1,5 +1,11 @@
 name: Build ZWRT for F7610UV3
+run-name: F7610UV3 ${{ inputs.test_only && '(config check)' || '(firmware)' }} @${{ inputs.zwrt_ref || 'master' }} / ${{ inputs.device || 'zte_f7610uv3' }}
 
+# 结构参照 xcc360/HG5585F-PonWRT：
+#   清磁盘 -> 装依赖 -> 浅克隆上游 -> 叠加 device/ -> feeds -> 计算缓存键 ->
+#   恢复 4 类缓存（toolchain / ccache / dl / target build_dir）-> 配置+硬断言 ->
+#   [test_only 到此为止] -> toolchain 编译(可缓存) -> 全量编译+镜像断言 ->
+#   保存缓存 -> 清理过期缓存 -> 产物 artifact / Release
 on:
   workflow_dispatch:
     inputs:
@@ -8,7 +14,7 @@ on:
         required: false
         default: "master"
       # 注意：OpenWrt 的 DEVICE 选择是单选 choice（一个 .config 只能选一个设备），
-      # 不能用布尔值“同时编两个设备”——那样只会保留最后一个，另一个机型不会出固件。
+      # 不能用布尔值"同时编两个设备"——那样只会保留最后一个，另一个机型不会出固件。
       device:
         description: "目标设备（单 profile 构建）"
         type: choice
@@ -20,6 +26,14 @@ on:
         description: "构建成功后把产物挂到 Release（tag: ci-latest），便于直接单文件下载"
         type: boolean
         default: true
+      test_only:
+        description: "只校验配置并上传 Config-final.txt，不编译（快速验证 DTS/config，约 2 分钟）"
+        type: boolean
+        default: false
+      use_build_cache:
+        description: "复用 build_dir/staging_dir 构建缓存（增量编译，可关掉做一次干净全量）"
+        type: boolean
+        default: true
   push:
     branches: [main]
     paths:
@@ -29,14 +43,19 @@ on:
 
 permissions:
   contents: write
-  actions: write # 允许清理旧的 ccache/dl 缓存条目
+  actions: write # 允许清理旧的 tc/pkg/ccache/dl 缓存条目
 
+# 并发：同 ref 的多次触发串行执行，绝不中途取消（编译 1~2 小时且要保存缓存）
 concurrency:
   group: build-f7610uv3-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   ZWRT_REPO: https://github.com/fxfall/ZWRT.git
+  ZWRT_DIR: zwrt
+  CACHE_PREFIX: f7610uv3
+  DEBIAN_FRONTEND: noninteractive
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   # ccache：跨 run 复用已编译目标文件，避免每次全量重编。
   # 关键：CONFIG_CCACHE 在 Kconfig 里依赖 CONFIG_DEVEL（bool ... if DEVEL），
   # 不写 CONFIG_DEVEL=y 时 defconfig 会静默丢掉 CONFIG_CCACHE，ccache 完全不生效。
@@ -52,12 +71,14 @@ jobs:
   build:
     name: Compile (ubuntu-24.04, x86_64)
     runs-on: ubuntu-24.04
-    timeout-minutes: 355
+    timeout-minutes: 420
     env:
       DEVICE: ${{ inputs.device || 'zte_f7610uv3' }}
     steps:
       - name: Checkout build repo
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
       - name: Free disk space
         run: |
@@ -69,119 +90,112 @@ jobs:
           df -h / /mnt || true
 
       - name: Install build dependencies
-        run: |
-          sudo apt-get update -y
-          PKGS="ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
-            bzip2 ccache clang cmake cpio curl device-tree-compiler diffutils ecj fastjar file flex \
-            gawk gcc-multilib gettext git gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 \
-            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev \
-            libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz \
-            mkisofs msmtp ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply \
-            python3-docutils python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion \
-            swig texinfo uglifyjs unzip upx-ucl vim wget xmlto xxd zlib1g-dev zstd"
-          if ! sudo apt-get install -y --no-install-recommends $PKGS; then
-            echo "::warning::整批安装失败，改为逐个安装（忽略缺失包）"
-            for p in $PKGS; do
-              sudo apt-get install -y --no-install-recommends "$p" || echo "::warning::跳过不可用依赖: $p"
-            done
-          fi
-          for t in gcc g++ make python3 perl awk rsync unzip ccache; do command -v "$t" >/dev/null || echo "::warning::缺少常用工具 $t"; done
+        run: bash scripts/wf-install-deps.sh
 
       - name: Clone ZWRT
         run: |
           REF="${{ inputs.zwrt_ref || 'master' }}"
           echo "ZWRT ref = $REF"
-          git clone --depth 1 --branch "$REF" "$ZWRT_REPO" zwrt 2>/dev/null || {
-            mkdir -p zwrt
-            git -C zwrt init -q
-            git -C zwrt remote add origin "$ZWRT_REPO"
-            git -C zwrt fetch --depth 1 origin "$REF"
-            git -C zwrt checkout -q FETCH_HEAD
+          git clone --depth 1 --branch "$REF" "$ZWRT_REPO" "$ZWRT_DIR" 2>/dev/null || {
+            mkdir -p "$ZWRT_DIR"
+            git -C "$ZWRT_DIR" init -q
+            git -C "$ZWRT_DIR" remote add origin "$ZWRT_REPO"
+            git -C "$ZWRT_DIR" fetch --depth 1 origin "$REF"
+            git -C "$ZWRT_DIR" checkout -q FETCH_HEAD
           }
-          git -C zwrt log -1 --format='ZWRT commit: %H  %ci  %s'
-          du -sh zwrt
+          git -C "$ZWRT_DIR" log -1 --format='ZWRT commit: %H  %ci  %s'
+          HASH="$(git -C "$ZWRT_DIR" rev-parse HEAD)"
+          echo "SOURCE_HASH=$HASH" >> "$GITHUB_ENV"
+          du -sh "$ZWRT_DIR"
 
       - name: Apply F7610UV3 device overlay
-        run: bash scripts/apply-device.sh zwrt
+        run: bash scripts/apply-device.sh "$ZWRT_DIR"
 
-      # 注意顺序：必须先把 feeds（尤其是 luci）update/install 到源码树，
-      # 再写 .config 并 `make defconfig`。否则 defconfig 扫描时看不到 luci 等
-      # feed 包，default-settings-30 依赖的 luci / luci-i18n-base-zh-cn 不会被
-      # 选中，最终 package/install 阶段 apk 报 "luci (no such package)"。
+      # 必须先 feeds update/install 再写 .config 并 make defconfig（见 wf-configure.sh 注释）
       - name: Feeds update and install
         run: |
-          cd zwrt
+          cd "$ZWRT_DIR"
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Configure (.config)
-        run: |
-          cd zwrt
-          DEVICE="${DEVICE:-zte_f7610uv3}"
-          case "$DEVICE" in
-            zte_f7610uv3|zte_f7615uv3b) ;;
-            *) echo "::error::不支持的设备: $DEVICE"; exit 2 ;;
-          esac
-          echo "target device = $DEVICE"
-          {
-            echo "CONFIG_TARGET_zte=y"
-            echo "CONFIG_TARGET_zte_zx279133=y"
-            # 一次只写一个 DEVICE：它是 choice，写两个只会保留最后一个
-            echo "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y"
-            # CCACHE 依赖 DEVEL：缺 DEVEL 时 CONFIG_CCACHE 会被 defconfig 丢掉
-            echo "CONFIG_DEVEL=y"
-            echo "CONFIG_CCACHE=y"
-            # default-settings-30 / default-settings-chn-30 在 package/install 阶段
-            # 硬依赖这两个包，显式打开，避免依赖推导缺项导致编译 1 小时后才失败
-            echo "CONFIG_PACKAGE_luci=y"
-            echo "CONFIG_PACKAGE_luci-i18n-base-zh-cn=y"
-          } > .config
-          make defconfig
-          # 快速失败 1：目标设备必须真的被选中，且只能有一个设备
-          if ! grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config; then
-            echo "::error::目标设备 ${DEVICE} 未被 defconfig 选中"
-            grep -E "^CONFIG_TARGET_PROFILE|^CONFIG_TARGET_.*_DEVICE_.*=y" .config || true
-            exit 1
-          fi
-          n="$(grep -c '^CONFIG_TARGET_zte_zx279133_DEVICE_.*=y' .config || true)"
-          if [ "$n" != "1" ]; then
-            echo "::error::选中了 $n 个设备（DEVICE 是单选 choice，只能 1 个）"
-            grep '^CONFIG_TARGET_zte_zx279133_DEVICE_.*=y' .config || true
-            exit 1
-          fi
-          grep -E "^CONFIG_TARGET_(BOARD|SUBTARGET|PROFILE)|^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config
-          # 快速失败 2：DEVEL + CCACHE 必须进入最终配置，否则缓存形同虚设
-          for s in CONFIG_DEVEL CONFIG_CCACHE; do
-            if ! grep -q "^${s}=y" .config; then
-              echo "::error::${s}=y 未进入最终配置（CCACHE 依赖 DEVEL=y），ccache 不会生效"
-              exit 1
-            fi
-          done
-          # 快速失败 3：确认 luci 相关包已进入配置
-          for p in luci luci-i18n-base-zh-cn; do
-            if ! grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
-              echo "::error::CONFIG_PACKAGE_${p}=y 未生成，检查 feeds 是否安装成功"
-              exit 1
-            fi
-          done
-          echo "configured OK: device=${DEVICE}, DEVEL+CCACHE=y, luci OK"
+      # 缓存键在 feeds 装好之后算：包缓存键要把各 feed 实际 commit、源码 commit、
+      # device/ 与配置脚本内容都算进去，任一项变化就换 key（避免复用旧 DTS 的 build_dir）
+      - name: Compute cache keys
+        id: cachekeys
+        run: bash scripts/wf-cache.sh key "$ZWRT_DIR"
 
-      # ---------- 缓存（1）：dl/ 源码包 ----------
-      # 必须放在 Configure 之后：key 里 hashFiles('zwrt/.config') 要等 .config 生成才有值。
+      # ---------- 缓存恢复（顺序：工具链 -> ccache -> dl -> target 包/内核构建产物） ----------
+      # 说明：全部用 restore/save 分离，且 continue-on-error（缓存故障不影响编译）
+      - name: Restore toolchain / host cache
+        id: restore_tc
+        if: ${{ inputs.use_build_cache != false }}
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            zwrt/build_dir/toolchain-*
+            zwrt/build_dir/host
+            zwrt/build_dir/hostpkg
+            zwrt/build_dir/stamp
+            zwrt/staging_dir/host
+            zwrt/staging_dir/hostpkg
+            zwrt/staging_dir/toolchain*
+          key: ${{ steps.cachekeys.outputs.KEY }}
+          restore-keys: |
+            ${{ steps.cachekeys.outputs.PREFIX }}
+
+      - name: Restore ccache
+        id: restore_ccache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: zwrt/.ccache
+          key: ${{ steps.cachekeys.outputs.CCACHE_KEY }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ steps.cachekeys.outputs.CCACHE_PREFIX }}
+            zwrt-ccache-
+
       - name: Restore dl cache (source tarballs)
-        id: cache-dl
+        id: restore_dl
         continue-on-error: true
         uses: actions/cache/restore@v4
         with:
           path: zwrt/dl
-          key: zwrt-dl-${{ inputs.zwrt_ref || 'master' }}-${{ hashFiles('zwrt/.config') }}
+          key: ${{ steps.cachekeys.outputs.DL_KEY }}
           restore-keys: |
-            zwrt-dl-${{ inputs.zwrt_ref || 'master' }}-
-            zwrt-dl-
+            ${{ steps.cachekeys.outputs.DL_PREFIX }}
+
+      - name: Restore target build cache (build_dir/staging_dir target)
+        id: restore_target
+        if: ${{ inputs.use_build_cache != false }}
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            zwrt/build_dir/target-*
+            zwrt/staging_dir/target-*
+          key: ${{ steps.cachekeys.outputs.PKG_KEY }}
+          restore-keys: |
+            ${{ steps.cachekeys.outputs.PKG_PREFIX }}
+
+      # 配置步骤内部先调 wf-cache.sh prepare（把新检出源码 mtime 调旧，让缓存产物被认作最新），
+      # 再写 .config / make defconfig / 断言 设备唯一 + DEVEL+CCACHE + luci
+      - name: Configure (.config) and assert
+        run: bash scripts/wf-configure.sh "$ZWRT_DIR"
+
+      - name: Upload Config-final.txt (test_only)
+        if: ${{ inputs.test_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: f7610uv3-config-${{ github.run_number }}
+          path: Config-final.txt
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Download upstream sources
+        if: ${{ !inputs.test_only }}
         run: |
-          cd zwrt
+          cd "$ZWRT_DIR"
           set +e
           for i in 1 2 3; do
             make download -j"$(nproc)" && break
@@ -192,37 +206,59 @@ jobs:
           find dl -type f -size -1024c -delete 2>/dev/null || true
           du -sh dl 2>/dev/null || true
 
-      - name: Save dl cache (skip if already hit)
-        if: steps.cache-dl.outputs.cache-hit != 'true'
+      - name: Save dl cache (skip if hit)
+        if: ${{ !cancelled() && !inputs.test_only && steps.restore_dl.outputs.cache-hit != 'true' }}
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: zwrt/dl
-          key: zwrt-dl-${{ inputs.zwrt_ref || 'master' }}-${{ hashFiles('zwrt/.config') }}
+          key: ${{ steps.cachekeys.outputs.DL_KEY }}
 
-      # ---------- 缓存（2）：ccache 编译缓存 ----------
-      # 注意：必须用 restore/save 两个独立 action（而不是 actions/cache 一步到位），
-      # 这样即使编译失败也能把已编译的部分存下来，下次接着用。
-      - name: Restore ccache
-        id: cache-ccache
-        continue-on-error: true
-        uses: actions/cache/restore@v4
-        with:
-          path: zwrt/.ccache
-          key: zwrt-ccache-${{ inputs.zwrt_ref || 'master' }}-${{ github.run_id }}
-          restore-keys: |
-            zwrt-ccache-${{ inputs.zwrt_ref || 'master' }}-
-            zwrt-ccache-
-
-      - name: Compile firmware
+      # toolchain 单独编、单独存缓存：冷启动时先拿到工具链缓存，后面包编译失败也不丢
+      - name: Build toolchain (cacheable)
+        if: ${{ !inputs.test_only }}
         run: |
           set -o pipefail
-          cd zwrt
-          echo "nproc = $(nproc)"
-          make -j"$(nproc)" V=s 2>&1 | tee ../build.log | tail -n 60
+          cd "$ZWRT_DIR"
+          LOG="$GITHUB_WORKSPACE/toolchain-build.log"; : > "$LOG"
+          if make -j"$(nproc)" toolchain/compile 2>&1 | tee -a "$LOG" | tail -n 40; then
+            echo "TOOLCHAIN_PARALLEL_OK=True"
+          else
+            echo "::warning::toolchain 并行构建失败，改用 -j1 V=s 重试"
+            make -j1 V=s toolchain/compile 2>&1 | tee -a "$LOG" | tail -n 100 || { tail -n 150 "$LOG"; exit 1; }
+          fi
+
+      - name: Save toolchain / host cache
+        if: ${{ !cancelled() && !inputs.test_only && inputs.use_build_cache != false && steps.restore_tc.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            zwrt/build_dir/toolchain-*
+            zwrt/build_dir/host
+            zwrt/build_dir/hostpkg
+            zwrt/build_dir/stamp
+            zwrt/staging_dir/host
+            zwrt/staging_dir/hostpkg
+            zwrt/staging_dir/toolchain*
+          key: ${{ steps.cachekeys.outputs.KEY }}
+
+      - name: Build firmware & verify image
+        if: ${{ !inputs.test_only }}
+        run: bash scripts/wf-build.sh "$ZWRT_DIR"
+
+      - name: Save target build cache
+        if: ${{ !cancelled() && !inputs.test_only && inputs.use_build_cache != false && steps.restore_target.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            zwrt/build_dir/target-*
+            zwrt/staging_dir/target-*
+          key: ${{ steps.cachekeys.outputs.PKG_KEY }}
 
       - name: ccache stats
-        if: ${{ success() || failure() }}
+        if: ${{ !cancelled() && !inputs.test_only }}
         continue-on-error: true
         run: |
           mkdir -p "$CCACHE_DIR"
@@ -230,52 +266,27 @@ jobs:
           ccache -s || true
 
       - name: Save ccache
-        if: ${{ success() || failure() }}
+        if: ${{ !cancelled() && !inputs.test_only }}
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: zwrt/.ccache
-          key: zwrt-ccache-${{ inputs.zwrt_ref || 'master' }}-${{ github.run_id }}
+          key: ${{ steps.cachekeys.outputs.CCACHE_KEY }}-${{ github.run_id }}
 
-      - name: Prune old cache entries
-        if: ${{ success() || failure() }}
+      - name: Prune stale caches
+        if: ${{ !cancelled() }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          # 只保留每类最新一条缓存（刚保存的那条），避免累积撑爆仓库 10 GB 缓存上限。
-          # dl 缓存按 .config 哈希命名，最多保留 2 条（最新 + 次新）；ccache 保留最新 1 条。
-          for pref in "zwrt-ccache-" "zwrt-dl-"; do
-            keep=1; [ "$pref" = "zwrt-dl-" ] && keep=2
-            ids=$(gh cache list --limit 100 --key "$pref" \
-                    --json id,createdAt --jq 'sort_by(.createdAt) | reverse | .['"$keep"':] | .[].id' 2>/dev/null || true)
-            for id in $ids; do
-              [ -n "$id" ] && gh cache delete "$id" --confirm >/dev/null 2>&1 || true
-            done
-          done
-          gh cache list --limit 20 --json key,sizeInBytes,createdAt \
-            --jq '.[] | "\(.key)\t\(.sizeInBytes)\t\(.createdAt)"' 2>/dev/null || true
+        run: bash scripts/wf-cache.sh prune
 
       - name: Show failure tail
         if: failure()
         run: |
-          echo "===== 最后 120 行构建日志 ====="
+          echo "===== build.log 最后 120 行 ====="
           tail -n 120 build.log 2>/dev/null || true
-
-      - name: Collect artifacts
-        if: always()
-        run: |
-          set -e
-          mkdir -p out
-          if [ -d zwrt/bin/targets/zte/zx279133 ]; then
-            find zwrt/bin/targets/zte/zx279133 -maxdepth 1 -type f \
-              \( -name "*.itb" -o -name "*sysupgrade*" -o -name "sha256sums" -o -name "*.buildinfo" -o -name "*.manifest" \) \
-              -exec cp -v {} out/ \;
-          fi
-          cp -v zwrt/.config out/build.config 2>/dev/null || true
-          ( cd out && sha256sum * > SHA256SUMS.txt 2>/dev/null || true )
-          ls -l out || true
-          du -sh out || true
+          echo "===== toolchain-build.log 最后 120 行 ====="
+          tail -n 120 toolchain-build.log 2>/dev/null || true
 
       - name: Job summary
         if: always()
@@ -283,19 +294,19 @@ jobs:
           {
             echo "## ZWRT F7610UV3 云编译结果"
             echo ""
-            echo "- 触发: \`${{ github.event_name }}\` / ref: \`${{ inputs.zwrt_ref || 'master' }}\`"
-            echo "- 设备: \`${DEVICE}\`（单选 profile）"
-            echo "- 缓存: dl hit=\`${{ steps.cache-dl.outputs.cache-hit || 'false' }}\`，ccache hit=\`${{ steps.cache-ccache.outputs.cache-hit || 'false' }}\`"
+            echo "- 触发: \`${{ github.event_name }}\` / ref: \`${{ inputs.zwrt_ref || 'master' }}\` / dev: \`${SOURCE_HASH:-?}\`"
+            echo "- 设备: \`${DEVICE}\`（单选 profile）；test_only=\`${{ inputs.test_only || 'false' }}\`；use_build_cache=\`${{ inputs.use_build_cache != false }}\`"
+            echo "- 缓存命中: tc(工具链)=\`${{ steps.restore_tc.outputs.cache-hit || 'false' }}\`，pkg(target)=\`${{ steps.restore_target.outputs.cache-hit || 'false' }}\`，ccache=\`${{ steps.restore_ccache.outputs.cache-hit || 'false' }}\`，dl=\`${{ steps.restore_dl.outputs.cache-hit || 'false' }}\`"
             echo ""
-            echo "| 文件 | 大小 |"
-            echo "| :--- | :--- |"
             if [ -d out ]; then
+              echo "| 文件 | 大小 |"
+              echo "| :--- | :--- |"
               for f in out/*; do [ -f "$f" ] && printf '| `%s` | %s |\n' "$(basename "$f")" "$(stat -c%s "$f")"; done
+              echo ""
+              echo '```'
+              cat out/SHA256SUMS.txt 2>/dev/null || true
+              echo '```'
             fi
-            echo ""
-            echo '```'
-            cat out/SHA256SUMS.txt 2>/dev/null || true
-            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload artifacts
@@ -306,11 +317,13 @@ jobs:
           path: |
             out/*
             build.log
+            toolchain-build.log
+            Config-final.txt
           if-no-files-found: warn
           retention-days: 30
 
       - name: Publish to Release ci-latest
-        if: success() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.upload_release != false))
+        if: success() && !inputs.test_only && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.upload_release != false))
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
