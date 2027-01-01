@@ -24,6 +24,7 @@ on:
 
 permissions:
   contents: write
+  actions: write # 允许清理旧的 ccache/dl 缓存条目
 
 concurrency:
   group: build-f7610uv3-${{ github.ref }}
@@ -31,6 +32,15 @@ concurrency:
 
 env:
   ZWRT_REPO: https://github.com/fxfall/ZWRT.git
+  # ccache：跨 run 复用已编译目标文件，避免每次全量重编。
+  # OpenWrt 在 CONFIG_CCACHE=y 时默认目录就是 $(TOPDIR)/.ccache = zwrt/.ccache，
+  # 这里显式指定到同一路径，方便对 zwrt/.ccache 做 Actions 缓存。
+  CCACHE_DIR: ${{ github.workspace }}/zwrt/.ccache
+  CCACHE_MAXSIZE: 2G
+  CCACHE_COMPRESS: "true"
+  CCACHE_COMPRESSLEVEL: "6"
+  CCACHE_NOHASHDIR: "1"
+  CCACHE_SLOPPINESS: "time_macros"
 
 jobs:
   build:
@@ -124,6 +134,19 @@ jobs:
           done
           echo "luci packages enabled: OK"
 
+      # ---------- 缓存（1）：dl/ 源码包 ----------
+      # 必须放在 Configure 之后：key 里 hashFiles('zwrt/.config') 要等 .config 生成才有值。
+      - name: Restore dl cache (source tarballs)
+        id: cache-dl
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: zwrt/dl
+          key: zwrt-dl-${{ inputs.zwrt_ref || 'master' }}-${{ hashFiles('zwrt/.config') }}
+          restore-keys: |
+            zwrt-dl-${{ inputs.zwrt_ref || 'master' }}-
+            zwrt-dl-
+
       - name: Download upstream sources
         run: |
           cd zwrt
@@ -137,12 +160,69 @@ jobs:
           find dl -type f -size -1024c -delete 2>/dev/null || true
           du -sh dl 2>/dev/null || true
 
+      - name: Save dl cache (skip if already hit)
+        if: steps.cache-dl.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: zwrt/dl
+          key: zwrt-dl-${{ inputs.zwrt_ref || 'master' }}-${{ hashFiles('zwrt/.config') }}
+
+      # ---------- 缓存（2）：ccache 编译缓存 ----------
+      # 注意：必须用 restore/save 两个独立 action（而不是 actions/cache 一步到位），
+      # 这样即使编译失败也能把已编译的部分存下来，下次接着用。
+      - name: Restore ccache
+        id: cache-ccache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: zwrt/.ccache
+          key: zwrt-ccache-${{ inputs.zwrt_ref || 'master' }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-ccache-${{ inputs.zwrt_ref || 'master' }}-
+            zwrt-ccache-
+
       - name: Compile firmware
         run: |
           set -o pipefail
           cd zwrt
           echo "nproc = $(nproc)"
           make -j"$(nproc)" V=s 2>&1 | tee ../build.log | tail -n 60
+
+      - name: ccache stats
+        if: ${{ success() || failure() }}
+        continue-on-error: true
+        run: |
+          mkdir -p "$CCACHE_DIR"
+          du -sh "$CCACHE_DIR" 2>/dev/null || true
+          ccache -s || true
+
+      - name: Save ccache
+        if: ${{ success() || failure() }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: zwrt/.ccache
+          key: zwrt-ccache-${{ inputs.zwrt_ref || 'master' }}-${{ github.run_id }}
+
+      - name: Prune old cache entries
+        if: ${{ success() || failure() }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 只保留每类最新一条缓存（刚保存的那条），避免累积撑爆仓库 10 GB 缓存上限。
+          # dl 缓存按 .config 哈希命名，最多保留 2 条（最新 + 次新）；ccache 保留最新 1 条。
+          for pref in "zwrt-ccache-" "zwrt-dl-"; do
+            keep=1; [ "$pref" = "zwrt-dl-" ] && keep=2
+            ids=$(gh cache list --limit 100 --key "$pref" \
+                    --json id,createdAt --jq 'sort_by(.createdAt) | reverse | .['"$keep"':] | .[].id' 2>/dev/null || true)
+            for id in $ids; do
+              [ -n "$id" ] && gh cache delete "$id" --confirm >/dev/null 2>&1 || true
+            done
+          done
+          gh cache list --limit 20 --json key,sizeInBytes,createdAt \
+            --jq '.[] | "\(.key)\t\(.sizeInBytes)\t\(.createdAt)"' 2>/dev/null || true
 
       - name: Show failure tail
         if: failure()
@@ -173,6 +253,7 @@ jobs:
             echo ""
             echo "- 触发: \`${{ github.event_name }}\` / ref: \`${{ inputs.zwrt_ref || 'master' }}\`"
             echo "- 设备: \`zte_f7610uv3\`（+ 上游参考 \`zte_f7615uv3b\`）"
+            echo "- 缓存: dl hit=\`${{ steps.cache-dl.outputs.cache-hit || 'false' }}\`，ccache hit=\`${{ steps.cache-ccache.outputs.cache-hit || 'false' }}\`"
             echo ""
             echo "| 文件 | 大小 |"
             echo "| :--- | :--- |"

@@ -19,7 +19,18 @@ device/zte_f7610uv3.mk              F7610UV3 设备 profile（OpenWrt image Make
 scripts/apply-device.sh             把 device/ 叠加进 ZWRT 源码树并自检
 ```
 
-工作流做的事：清磁盘 → 装编译依赖 → 浅克隆 ZWRT（可指定 ref）→ 叠加 `device/` → 写 3 行 `.config` 并 `make defconfig` → `feeds update/install` → `make download` → `make -j$(nproc)` → 收集产物 → 上传 artifact / Release。
+工作流做的事：清磁盘 → 装编译依赖 → 浅克隆 ZWRT（可指定 ref）→ 叠加 `device/` → `feeds update/install` → 写 `.config` 并 `make defconfig` → 恢复 dl 缓存 → `make download` → 保存 dl 缓存 → 恢复 ccache → `make -j$(nproc)` → 保存 ccache → 清理旧缓存 → 收集产物 → 上传 artifact / Release。
+
+### 缓存策略（避免每次全量重编）
+
+| 缓存 | 路径 | Key | 说明 |
+| :--- | :--- | :--- | :--- |
+| 源码包 | `zwrt/dl` | `zwrt-dl-<ref>-<hash(.config)>` | 命中即跳过重复下载；按 `.config` 哈希区分，失败也保存，保留最新 2 条 |
+| 编译缓存 | `zwrt/.ccache` | `zwrt-ccache-<ref>-<run_id>`，restore 按前缀取最新 | OpenWrt `CONFIG_CCACHE=y` 产物；**编译失败也会保存**（restore/save 分离），限制 2 GB（压缩） |
+
+- GitHub 仓库缓存上限 10 GB，工作流最后一步会删除旧的 `zwrt-ccache-*` / `zwrt-dl-*` 条目（只留最新），并打印当前缓存清单。
+- 首次运行是冷缓存，仍需全量编译一次（1–3 小时）；之后同一 `zwrt_ref` 的重新构建会复用 ccache，通常明显缩短；升级 ZWRT 版本后缓存仍可用（按目标文件内容匹配，仅重新编译变化的部分）。
+- 缓存步骤全部 `continue-on-error: true`，缓存故障不会导致构建失败。
 
 ## 如何触发
 
