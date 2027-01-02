@@ -2,11 +2,9 @@
 # 编译完整固件、断言镜像负载、把产物整理到 out/
 # 用法：bash scripts/wf-build.sh /path/to/zwrt
 #
-# 实时进度：完整 V=s 输出仍然写 $WS/build.log（artifact 可下载，失败排查用）；
-# GitHub Actions 页面里实时转发「进度事件」（包完成 time: / 打补丁 Applying /
-# 内核编译 CC、AR、LD / 报错）+ 每 30s 一次心跳（已跑时长、日志规模、
-# 已完成步骤数、当前所在目录、最近完成的包），避免把几十 MB 的 V=s 全量
-# 刷进页面，又能随时看到编到哪了。
+# 日志风格与 PT1570-R10-PonWRT / HG5585F-PonWRT 对齐：
+#   默认 make 输出（包级 `make[3] -C <包> compile` 行）直接进 Actions 页面并 tee 到 build.log；
+#   只有并行构建失败时才回退 `-j1 V=s` 并把最后 150 行打包进 ::group:: 便于排查。
 set -uo pipefail
 ROOT="${1:-$PWD}"
 WS="${GITHUB_WORKSPACE:-$(cd "$(dirname "$0")/.." && pwd)}"
@@ -18,58 +16,15 @@ mkdir -p "$WS/out"
 : > "$LOG"
 JOBS="${JOBS:-$(nproc)}"
 
-# 关键进度行过滤（完整日志在 build.log 里，这里只挑出有信息量的）
-FILTER='^time: |^Applying |^make\[[0-9]+\]: Entering directory .*/zwrt/(package|target|toolchain)/|^  (CC|AR|LD|AS|OBJCOPY|MODPOST|HOSTCC)|error:|Error [0-9]|^make.*\*\*\* '
-
-# build_once <make 参数> <是否从头跟随日志:1/0>
-#   返回 make 的退出码
-build_once() {
-  local mflags="$1" from_start="${2:-1}"
-  local t0 mpid fpid rc
-  t0=$(date +%s)
-
-  make $mflags V=s >> "$LOG" 2>&1 &
-  mpid=$!
-
-  # 1) 实时转发关键进度行：tail 跟随 build.log，make 退出后 tail --pid 自动结束
-  (
-    if [ "$from_start" = "1" ]; then
-      tail -n +1 -F "$LOG" --pid="$mpid" 2>/dev/null
-    else
-      tail -n 0 -F "$LOG" --pid="$mpid" 2>/dev/null
-    fi \
-      | grep --line-buffered -aE "$FILTER" \
-      | sed -u -E "s#^make\[[0-9]+\]: Entering directory '.*/zwrt/#>> 开始 #; s#'\$##; s#^time: #<< 完成 #; s|#[0-9.]+#[0-9.]+#([0-9.]+)\$| (real \1s)|"
-  ) &
-  fpid=$!
-
-  # 2) 心跳：每 30s 一行进度摘要
-  while kill -0 "$mpid" 2>/dev/null; do
-    sleep 30
-    kill -0 "$mpid" 2>/dev/null || break
-    local el lines kb done_n last cur
-    el=$(( $(date +%s) - t0 ))
-    lines=$(wc -l < "$LOG" 2>/dev/null || echo 0)
-    kb=$(( $(stat -c%s "$LOG" 2>/dev/null || echo 0) / 1024 ))
-    done_n=$(grep -a -c '^time: ' "$LOG" 2>/dev/null || true)
-    last=$(grep -a '^time: ' "$LOG" 2>/dev/null | tail -n 1 | sed -E 's/^time: //; s/#.*//')
-    cur=$(grep -a 'Entering directory' "$LOG" 2>/dev/null | tail -n 1 | sed -E "s#.*/zwrt/##; s#'\$##")
-    echo "[build +$((el/60))m$((el%60))s] 日志 ${lines:-0} 行 / ${kb} KiB | 已完成步骤 ${done_n:-0} | 当前 ${cur:-?} | 最近完成 ${last:-?}"
-  done
-
-  wait "$mpid"
-  rc=$?
-  wait "$fpid" 2>/dev/null || true
-  echo "[build_once] make $mflags 退出码=$rc 用时=$(( $(date +%s) - t0 ))s"
-  return $rc
-}
-
-echo "STEP: build firmware (device=$DEVICE, -j$JOBS)"
-if build_once "-j$JOBS" 1; then
+echo "building firmware with -j$JOBS"
+if make -j"$JOBS" 2>&1 | tee -a "$LOG"; then
   echo "PARALLEL_BUILD_OK=True"
 else
-  echo "::warning::并行构建失败，改用 -j1 V=s 重试并保留完整日志"
-  if ! build_once "-j1" 0; then
+  echo "::warning::parallel build failed, retrying with -j1 V=s"
+  if ! make -j1 V=s 2>&1 | tee -a "$LOG"; then
+    echo "::group::BUILD FAILED - last 150 lines"
+    tail -n 150 "$LOG"
+    echo "::endgroup::"
     echo "::error::固件编译失败（完整日志见 build.log artifact）"
     exit 1
   fi
