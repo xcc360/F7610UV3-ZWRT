@@ -96,6 +96,26 @@ if [ -n "$ROOTFS" ] && [ -d "$ROOTFS" ]; then
     zm_err=1
   fi
   [ "$zm_err" = 0 ] || exit 1
+
+  # tailscale 三件套：tailscaled/tailscale + LuCI 界面 + 中文语言包
+  ts_err=0
+  for f in usr/sbin/tailscaled usr/sbin/tailscale etc/init.d/tailscale \
+           usr/share/luci/menu.d/luci-app-tailscale-community.json \
+           usr/share/rpcd/acl.d/luci-app-tailscale-community.json \
+           usr/share/rpcd/ucode/tailscale.uc; do
+    if [ -e "$ROOTFS/$f" ]; then
+      echo "  OK   tailscale: $f"
+    else
+      echo "::error::rootfs 缺 tailscale 组件: $f" >&2
+      ts_err=1
+    fi
+  done
+  if ls "$ROOTFS"/usr/lib/lua/luci/i18n/*.zh-cn.lmo 2>/dev/null | grep -qiE 'community|tailscale'; then
+    echo "  OK   tailscale: 中文语言包 lmo"
+  else
+    echo "::warning::rootfs 未见 tailscale 中文语言包 lmo（检查 luci-i18n-tailscale-community-zh-cn）"
+  fi
+  [ "$ts_err" = 0 ] || exit 1
 else
   echo "  (rootfs 目录不可用，跳过负载软校验)"
 fi
