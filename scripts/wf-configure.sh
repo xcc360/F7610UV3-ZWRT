@@ -32,6 +32,17 @@ echo "STEP: defconfig (device=$DEVICE)"
   # default-settings-30 / default-settings-chn-30 在 package/install 硬依赖这两个包
   echo "CONFIG_PACKAGE_luci=y"
   echo "CONFIG_PACKAGE_luci-i18n-base-zh-cn=y"
+  # 简体中文语言包（与 PT1570 个性化设置一致）：LuCI 语言项选 zh_Hans + firewall 中文包
+  echo "CONFIG_LUCI_LANG_zh_Hans=y"
+  echo "CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y"
+  # tailscale 三件套（与 PT1570 个性化设置一致）：
+  # tailscale（packages feed，golang 编译，依赖 ca-bundle + kmod-tun）
+  # + luci-app-tailscale-community（luci feed 的 LuCI 管理界面）
+  # + luci-i18n-tailscale-community-zh-cn（其中文语言包）
+  echo "CONFIG_PACKAGE_tailscale=y"
+  echo "CONFIG_PACKAGE_luci-app-tailscale-community=y"
+  echo "CONFIG_PACKAGE_luci-i18n-tailscale-community-zh-cn=y"
+  echo "CONFIG_PACKAGE_kmod-tun=y"
   # xxmesh（跨平台 Mesh 主控）：ZWRT 源码树自带 package/fxfall/zmesh，
   # 与 PT1570-H10 固件里 xxxpush/xxmesh 是同一套 ZMesh 主控。
   # 选 zmeshd + zmeshd-ir + zmesh-ctl + LuCI 界面 + 简体中文语言包；
@@ -71,13 +82,26 @@ done
 echo "  OK   CONFIG_DEVEL=y CONFIG_CCACHE=y"
 
 echo "STEP: assert luci packages"
-for p in luci luci-i18n-base-zh-cn; do
+for p in luci luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn; do
   if ! grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
     echo "::error::CONFIG_PACKAGE_${p}=y 未生成，检查 feeds 是否安装成功"
     exit 1
   fi
 done
-echo "  OK   luci + luci-i18n-base-zh-cn"
+echo "  OK   luci + luci-i18n-base-zh-cn + luci-i18n-firewall-zh-cn"
+
+echo "STEP: assert tailscale + zh_Hans"
+for s in CONFIG_LUCI_LANG_zh_Hans \
+         CONFIG_PACKAGE_tailscale \
+         CONFIG_PACKAGE_luci-app-tailscale-community \
+         CONFIG_PACKAGE_luci-i18n-tailscale-community-zh-cn \
+         CONFIG_PACKAGE_kmod-tun; do
+  if ! grep -q "^${s}=y" .config; then
+    echo "::error::${s}=y 未进入最终配置（tailscale 三件套 / 简体中文语言包）"
+    exit 1
+  fi
+done
+echo "  OK   zh_Hans + tailscale + luci-app-tailscale-community + zh-cn + kmod-tun"
 
 echo "STEP: assert xxmesh packages"
 for p in zmeshd-ir zmeshd zmesh-ctl luci-app-zmesh luci-i18n-zmesh-zh-cn; do
@@ -96,4 +120,4 @@ echo "  OK   xxmesh: zmeshd-ir + zmeshd + zmesh-ctl + luci-app-zmesh + zh-cn (FU
 
 cp .config "$WS/Config-final.txt"
 echo "  OK   Config-final.txt 已生成"
-echo "configured OK: device=${DEVICE}, DEVEL+CCACHE=y, luci OK, xxmesh OK"
+echo "configured OK: device=${DEVICE}, DEVEL+CCACHE=y, luci+zh_Hans OK, tailscale OK, xxmesh OK"
