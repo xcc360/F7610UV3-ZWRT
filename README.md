@@ -18,7 +18,7 @@ device/zx279133-zte-f7610uv3.dts   F7610UV3 设备树（衍生自上游 f7615uv3
 device/zte_f7610uv3.mk              F7610UV3 设备 profile（OpenWrt image Makefile）
 scripts/apply-device.sh             把 device/ 叠加进 ZWRT 源码树、钉 zmesh.config 默认关闭并自检
 scripts/wf-install-deps.sh          安装 apt 编译依赖（失败自动切清华镜像重试）
-scripts/wf-configure.sh             写 .config（含 xxmesh）+ defconfig + 设备/CCACHE/luci/xxmesh 硬断言，输出 Config-final.txt
+scripts/wf-configure.sh             写 .config（含 xxmesh、tailscale、简体中文）+ defconfig + 设备/CCACHE/luci/tailscale/xxmesh 硬断言，输出 Config-final.txt
 scripts/wf-cache.sh                 缓存键计算 / 源码 mtime 准备 / 过期缓存清理
 scripts/wf-build.sh                 编译固件 + 镜像负载断言（含 xxmesh 组件）+ 产物整理到 out/
 ```
@@ -36,6 +36,15 @@ ZWRT 源码树自带 `package/fxfall/zmesh`（与 PT1570-H10 固件里的 `xxxpu
 - **默认关闭**：`apply-device.sh` 会把源码树里 `zmesh/files/zmesh.config` 的 `option enabled '1'` 钉成 `'0'`，固件首启后 zmeshd 不启动、不接管 Wi-Fi；要组网时在 LuCI「ZMesh」页面手动开启（`uci set zmesh.global.enabled='1'`）。
 - 断言：`wf-configure.sh` 校验上述 `CONFIG_*` 都在最终 `.config` 里；`wf-build.sh` 校验 rootfs 里有 `usr/sbin/zmeshd`、`usr/bin/zmesh-ctl`、`usr/lib/libzmeshd_ir.so`、`usr/share/luci/menu.d/luci-app-zmesh.json`、`usr/share/rpcd/ucode/luci.zmesh`、`view/zmesh/overview.js`、`zmesh.zh-cn.lmo`，且 `/etc/config/zmesh` 的 `enabled` 为 `'0'`，缺任一项直接判构建失败。
 - 缓存提示：`apply-device.sh` / `wf-configure.sh` 都在 pkg 缓存键里，改完这两个脚本后首次编译会回落到无缓存全量（约 1.5–2 小时）；之后再改别的配置仍可命中增量。
+
+### tailscale 与简体中文语言包
+
+与 PT1570 个性化设置对齐，固件内置 Tailscale VPN 与简体中文语言包：
+
+- **tailscale 三件套**：`tailscale`（packages feed `net/tailscale`，golang1.27 编译，依赖 `ca-bundle` + `kmod-tun`）、`luci-app-tailscale-community`（luci feed 的 LuCI 管理页面「Tailscale」）、`luci-i18n-tailscale-community-zh-cn`（其中文语言包）；另显式选 `kmod-tun`。
+- **简体中文**：`CONFIG_LUCI_LANG_zh_Hans=y`（LuCI 语言项选简体中文）+ `luci-i18n-base-zh-cn` + `luci-i18n-firewall-zh-cn`（其余已选 LuCI 应用的中文包由各自依赖默认带入）。
+- **断言**：`wf-configure.sh` 校验上面 5 个 `CONFIG_*` 全部进入最终 `.config`（缺一即 `exit 1`，在配置阶段就失败，不浪费编译时间）；`wf-build.sh` 校验 rootfs 有 `usr/sbin/tailscaled`、`usr/sbin/tailscale`、`etc/init.d/tailscale`、`usr/share/luci/menu.d/luci-app-tailscale-community.json`、`usr/share/rpcd/acl.d/luci-app-tailscale-community.json`、`usr/share/rpcd/ucode/tailscale.uc`；中文 lmo 未命中只给 `::warning::`。
+- **首次编译提示**：`tailscale` 由 Go 编译，dl 缓存里没有 golang1.27 源码包时会先下载并构建 host go，比平常多几分钟。
 
 ### 缓存策略（避免每次全量重编）
 
