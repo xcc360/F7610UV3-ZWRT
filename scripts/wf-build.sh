@@ -117,6 +117,30 @@ if [ -n "$ROOTFS" ] && [ -d "$ROOTFS" ]; then
   else
     echo "::warning::rootfs 未见 lib/firmware/mediatek/mt7916_eeprom.bin"
   fi
+
+  # xxmesh（ZWRT 自带 package/fxfall/zmesh）：zmeshd + zmeshd-ir + zmesh-ctl + luci-app-zmesh + 简中
+  zm_err=0
+  for f in usr/sbin/zmeshd usr/sbin/zmesh-upgrade usr/bin/zmesh-ctl \
+           usr/lib/libzmeshd_ir.so \
+           usr/share/luci/menu.d/luci-app-zmesh.json \
+           usr/share/rpcd/ucode/luci.zmesh \
+           usr/share/rpcd/acl.d/luci-app-zmesh.json \
+           www/luci-static/resources/view/zmesh/overview.js \
+           usr/lib/lua/luci/i18n/zmesh.zh-cn.lmo; do
+    if [ -e "$ROOTFS/$f" ]; then
+      echo "  OK   xxmesh: $f"
+    else
+      echo "::error::rootfs 缺 xxmesh 组件: $f" >&2
+      zm_err=1
+    fi
+  done
+  if grep -qE "^[[:space:]]*option[[:space:]]+enabled[[:space:]]+'0'" "$ROOTFS/etc/config/zmesh" 2>/dev/null; then
+    echo "  OK   xxmesh: /etc/config/zmesh 默认 option enabled '0'（首启不接管 Wi-Fi）"
+  else
+    echo "::error::/etc/config/zmesh 缺失或 enabled 不是默认 '0'（首启会直接接管 Wi-Fi）" >&2
+    zm_err=1
+  fi
+  [ "$zm_err" = 0 ] || exit 1
 else
   echo "  (rootfs 目录不可用，跳过负载软校验)"
 fi

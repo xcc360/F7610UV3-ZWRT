@@ -32,6 +32,17 @@ echo "STEP: defconfig (device=$DEVICE)"
   # default-settings-30 / default-settings-chn-30 在 package/install 硬依赖这两个包
   echo "CONFIG_PACKAGE_luci=y"
   echo "CONFIG_PACKAGE_luci-i18n-base-zh-cn=y"
+  # xxmesh（跨平台 Mesh 主控）：ZWRT 源码树自带 package/fxfall/zmesh，
+  # 与 PT1570-H10 固件里 xxxpush/xxmesh 是同一套 ZMesh 主控。
+  # 选 zmeshd + zmeshd-ir + zmesh-ctl + LuCI 界面 + 简体中文语言包；
+  # 默认 enabled '0' 由 apply-device.sh 钉在 zmesh.config 里（首启不接管预置 Wi-Fi）。
+  echo "CONFIG_PACKAGE_zmeshd-ir=y"
+  echo "CONFIG_PACKAGE_zmeshd=y"
+  echo "CONFIG_PACKAGE_zmesh-ctl=y"
+  echo "CONFIG_PACKAGE_luci-app-zmesh=y"
+  echo "CONFIG_PACKAGE_luci-i18n-zmesh-zh-cn=y"
+  echo "CONFIG_ZMESH_BUILD_FULL=y"
+  echo "CONFIG_ZMESH_ENABLE_DLOPEN=y"
 } > .config
 make defconfig
 
@@ -68,6 +79,21 @@ for p in luci luci-i18n-base-zh-cn; do
 done
 echo "  OK   luci + luci-i18n-base-zh-cn"
 
+echo "STEP: assert xxmesh packages"
+for p in zmeshd-ir zmeshd zmesh-ctl luci-app-zmesh luci-i18n-zmesh-zh-cn; do
+  if ! grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
+    echo "::error::CONFIG_PACKAGE_${p}=y 未生成（检查 ZWRT 源码树 package/fxfall/zmesh 与 luci 语言包）"
+    exit 1
+  fi
+done
+for s in CONFIG_ZMESH_BUILD_FULL CONFIG_ZMESH_ENABLE_DLOPEN; do
+  if ! grep -q "^${s}=y" .config; then
+    echo "::error::${s}=y 未进入最终配置（zmeshd-ir 未选中或被裁剪，xxmesh 协议不完整）"
+    exit 1
+  fi
+done
+echo "  OK   xxmesh: zmeshd-ir + zmeshd + zmesh-ctl + luci-app-zmesh + zh-cn (FULL + DLOPEN)"
+
 cp .config "$WS/Config-final.txt"
 echo "  OK   Config-final.txt 已生成"
-echo "configured OK: device=${DEVICE}, DEVEL+CCACHE=y, luci OK"
+echo "configured OK: device=${DEVICE}, DEVEL+CCACHE=y, luci OK, xxmesh OK"

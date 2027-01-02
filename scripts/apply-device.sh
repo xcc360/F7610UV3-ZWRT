@@ -21,5 +21,16 @@ grep -q 'DEVICE_DTS := zx279133-zte-f7610uv3' "$MK_DIR/zte_f7610uv3.mk"
 grep -q 'compatible = "zte,f7610uv3"' "$DTS_DIR/zx279133-zte-f7610uv3.dts"
 grep -q 'TARGET_DEVICES += zte_f7610uv3' "$MK_DIR/zte_f7610uv3.mk"
 
+# xxmesh（ZWRT 源码树自带的 package/fxfall/zmesh）：
+# 与 PT1570-H10 固件里 xxxpush/xxmesh 的默认一致，把随镜像打包的
+# /etc/config/zmesh 默认 enabled 从 '1' 钉成 '0'，首启不接管预置 Wi-Fi / SSID；
+# 需要组网时在 LuCI → ZMesh 里手动启用。
+ZM_CFG="$ZWRT_DIR/package/fxfall/zmesh/zmesh/files/zmesh.config"
+[ -f "$ZM_CFG" ] || { echo "错误: 找不到 $ZM_CFG（ZWRT 源码结构不符，缺 package/fxfall/zmesh）" >&2; exit 2; }
+sed -i -E "s/^([[:space:]]*option[[:space:]]+enabled[[:space:]]+)'1'/\1'0'/" "$ZM_CFG"
+grep -qE "^[[:space:]]*option[[:space:]]+enabled[[:space:]]+'0'" "$ZM_CFG" \
+  || { echo "错误: $ZM_CFG 默认 enabled 未能设为 '0'" >&2; exit 2; }
+echo "xxmesh: zmesh.config 默认 enabled='0'（首启不接管 Wi-Fi）"
+
 echo "== 设备叠加完成 =="
 ls -l "$DTS_DIR/zx279133-zte-f7610uv3.dts" "$MK_DIR/zte_f7610uv3.mk"

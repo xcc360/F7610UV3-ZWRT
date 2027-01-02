@@ -16,16 +16,26 @@
 .github/workflows/build.yml   云端编译工作流（手动触发 / push 触发）
 device/zx279133-zte-f7610uv3.dts   F7610UV3 设备树（衍生自上游 f7615uv3b）
 device/zte_f7610uv3.mk              F7610UV3 设备 profile（OpenWrt image Makefile）
-scripts/apply-device.sh             把 device/ 叠加进 ZWRT 源码树并自检
+scripts/apply-device.sh             把 device/ 叠加进 ZWRT 源码树、钉 zmesh.config 默认关闭并自检
 scripts/wf-install-deps.sh          安装 apt 编译依赖（失败自动切清华镜像重试）
-scripts/wf-configure.sh             写 .config + defconfig + 设备/CCACHE/luci 硬断言，输出 Config-final.txt
+scripts/wf-configure.sh             写 .config（含 xxmesh）+ defconfig + 设备/CCACHE/luci/xxmesh 硬断言，输出 Config-final.txt
 scripts/wf-cache.sh                 缓存键计算 / 源码 mtime 准备 / 过期缓存清理
-scripts/wf-build.sh                 编译固件 + 镜像负载断言 + 产物整理到 out/
+scripts/wf-build.sh                 编译固件 + 镜像负载断言（含 xxmesh 组件）+ 产物整理到 out/
 ```
 
 工作流做的事（结构参照 [HG5585F-PonWRT](https://github.com/xcc360/HG5585F-PonWRT)）：清磁盘 → 装依赖 → 浅克隆 ZWRT（可指定 ref）→ 叠加 `device/` → `feeds update/install` → **计算缓存键** → **恢复 4 类缓存**（工具链/host、ccache、dl、target 包与内核构建产物）→ 写 `.config`（含 `CONFIG_DEVEL=y` + `CONFIG_CCACHE=y`）并 `make defconfig` + 自检 →（`test_only` 时到此为止，只上传 `Config-final.txt`）→ `make download` → **单独编 toolchain 并存缓存** → `make -j$(nproc)`（失败自动 `-j1 V=s` 重试）→ 镜像负载断言 → 保存 target/ccache/dl 缓存 → 清理旧缓存 → 产物 artifact / Release。
 
 > 设备选择是 OpenWrt 的**单选 choice**：一次只编一个 `device`（默认 `zte_f7610uv3`；要参考机型就另触发一次并把 `device` 选成 `zte_f7615uv3b`）。早期版本同时写两个 `..._DEVICE_*=y` 会被 `defconfig` 以 `changes choice state` 覆盖成最后一个，结果只出 `f7615uv3b` 固件、没有 F7610UV3 的——工作流现在会自检“选中设备数必须为 1”。
+
+### xxmesh（ZMesh 跨平台 Mesh 主控）
+
+ZWRT 源码树自带 `package/fxfall/zmesh`（与 PT1570-H10 固件里的 `xxxpush/xxmesh` 是同一套 ZMesh 主控），本仓库直接在 `.config` 里选中并入镜像，**不需要从外部导入包**：
+
+- 选中的包：`zmeshd-ir`、`zmeshd`、`zmesh-ctl`、`luci-app-zmesh`（LuCI 菜单「ZMesh」）、`luci-i18n-zmesh-zh-cn`（简体中文）。
+- 配置开关：`CONFIG_ZMESH_BUILD_FULL=y`（EasyMesh / TP-Link TPDS / ZTE OEM / ZML2 / ZMesh-Ext / OWRT ubus / AiMesh / xxEasyMesh 全量内置进 `libzmeshd_ir.so`）、`CONFIG_ZMESH_ENABLE_DLOPEN=y`；`ZMESH_ZTE_ROOMPON` 在 `TARGET_zte` 下默认 `y`（面向原厂 ZTE FTTR 从机，`zmesh.roompon.enabled` 默认关）。
+- **默认关闭**：`apply-device.sh` 会把源码树里 `zmesh/files/zmesh.config` 的 `option enabled '1'` 钉成 `'0'`，固件首启后 zmeshd 不启动、不接管 Wi-Fi；要组网时在 LuCI「ZMesh」页面手动开启（`uci set zmesh.global.enabled='1'`）。
+- 断言：`wf-configure.sh` 校验上述 `CONFIG_*` 都在最终 `.config` 里；`wf-build.sh` 校验 rootfs 里有 `usr/sbin/zmeshd`、`usr/bin/zmesh-ctl`、`usr/lib/libzmeshd_ir.so`、`usr/share/luci/menu.d/luci-app-zmesh.json`、`usr/share/rpcd/ucode/luci.zmesh`、`view/zmesh/overview.js`、`zmesh.zh-cn.lmo`，且 `/etc/config/zmesh` 的 `enabled` 为 `'0'`，缺任一项直接判构建失败。
+- 缓存提示：`apply-device.sh` / `wf-configure.sh` 都在 pkg 缓存键里，改完这两个脚本后首次编译会回落到无缓存全量（约 1.5–2 小时）；之后再改别的配置仍可命中增量。
 
 ### 缓存策略（避免每次全量重编）
 
