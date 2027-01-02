@@ -67,11 +67,15 @@ if [ -n "$ROOTFS" ] && [ -d "$ROOTFS" ]; then
   else
     echo "::warning::rootfs 未见 usr/sbin/zte-wlan-caldata"
   fi
-  if [ -e "$ROOTFS/lib/firmware/mediatek/mt7916_eeprom.bin" ]; then
-    echo "  OK   mt7916_eeprom.bin"
-  else
-    echo "::warning::rootfs 未见 lib/firmware/mediatek/mt7916_eeprom.bin"
-  fi
+  # mt7916_eeprom.bin 不进镜像：由 zte-wlan-caldata 开机时从设备 wlan MTD 分区提取到 /tmp/zte-wlan 再软链；
+  # 这里改为断言“提取器 + 两个触发点（preinit / firmware hotplug）”都在 rootfs 里。
+  for f in lib/preinit/86_zte_wlan_caldata etc/hotplug.d/firmware/11-mt7916-caldata; do
+    if [ -e "$ROOTFS/$f" ]; then
+      echo "  OK   $f"
+    else
+      echo "::warning::rootfs 未见 $f（mt7916_eeprom.bin 提取链路缺失？）"
+    fi
+  done
 
   # xxmesh（ZWRT 自带 package/fxfall/zmesh）：zmeshd + zmeshd-ir + zmesh-ctl + luci-app-zmesh + 简中
   zm_err=0
